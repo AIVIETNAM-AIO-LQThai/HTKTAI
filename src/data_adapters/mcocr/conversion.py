@@ -1,112 +1,132 @@
-"""Conservative source-derived candidates, not visually verified labels."""
+"""Project literal, visible document structure into Part 2."""
+from copy import deepcopy
 import re
-from collections import defaultdict
-from src.data_generation.normalization import strip_accents
+from src.data_generation.normalization import normalize_key
 
-DATE = r'\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}'
-TIME = r'\d{1,2}:\d{2}(?::\d{2})?'
-DATETIME = rf'(?:{DATE}(?:[ \t]*[-–]?[ \t]*{TIME}(?:\s*(?:AM|PM|SA|CH))?)?|{TIME}[ \t]*[-–]?[ \t]*{DATE})'
-MONEY = r'(?:[0-9]+(?:[., ]\d+)*)(?:\s*(?:VND|VNĐ|đ|₫|d))?'
-TOTAL_LABEL = r'(?:tong\s+(?:tien\s+phai\s+t\.?\s*toan|tien\s+phai\s+thanh\s+toan|so\s+tien\s+thanh\s+toan|so\s+thanh\s+toan|thanh\s+toan|tien\s+thanh\s+toan|tien|cong(?:\s*\(da gom vat\))?)|tien\s+thanh\s+toan|khach\s+phai\s+tra|thanh\s+toan|tong)'
+REGIONS = {'title': 'document_title', 'header': 'header_info', 'footer': 'footer_note'}
 
 
-def fold(text):
-    return strip_accents(text).lower()
+def key(label):
+    return normalize_key(label) if isinstance(label, str) else ''
 
 
-def strip_prefix(text, pattern):
-    # Accent folding preserves indices for the NFC strings in the original CSV.
-    m = re.match(pattern, fold(text))
-    return text[m.end():].strip() if m else text
+def scalar(node):
+    state = node.get('state', 'present')
+    if state not in ('present', 'empty', 'unreadable', 'uncertain', 'absent'):
+        raise ValueError(f'Unknown field state: {state}')
+    value = node.get('value')
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f'Expected string or null: {value!r}')
+    return value if state == 'present' and value and value.strip() else None
 
 
-def joined(segments, prefix):
-    parts = [(s, strip_prefix(s.text, prefix)) for s in segments]
-    parts = [(s, t) for s, t in parts if t and not re.fullmatch(r'[:.\- ]+', t)]
-    if not parts:
-        return None
-    parts.sort(key=lambda st: (st[0].cy, st[0].bbox[0]))
-    for (a, _), (b, _) in zip(parts, parts[1:]):
-        ax, ay, aw, ah = a.bbox
-        bx, by, bw, bh = b.bbox
-        # Do not concatenate separated blocks or competing same-line values.
-        if not (0.45 * min(ah, bh) <= b.cy-a.cy <= 2.5 * max(ah, bh) and min(ax+aw, bx+bw) > max(ax, bx)):
-            return None
-    return ' '.join(t for _, t in parts)
+def children(node):
+    return node.get('children', node.get('nodes', []))
 
 
-def timestamp(segments):
-    values = []
-    for s in segments:
-        t = s.text
-        if re.search(r'\b(?:vao|ra|den|bat dau|ket thuc)\b', fold(t)):
-            return None, 'ambiguous_temporal_role'
-        t = strip_prefix(t, r'^(?:ngay\s+(?:ban|giao dich)|ngay\s*[/ ]\s*gio|ngay|thoi gian(?: giao dich)?|date|time)\s*[:：]?\s*')
-        if not t:
-            continue
-        if not re.fullmatch(DATETIME, t, re.I):
-            return None, 'unrecognized_timestamp'
-        values.append(t)
-    if len(set(values)) != 1:
-        return None, 'missing_or_multiple_timestamps'
-    t = values[0]
-    return (('transaction_datetime' if re.search(TIME, t) else 'transaction_date', t), None)
+def table_data(node):
+    columns, rows = node['columns'], node['rows']
+    if not isinstance(columns, list) or not isinstance(rows, list):
+        raise ValueError('Invalid table columns or rows')
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(columns):
+            raise ValueError('Table dimension mismatch')
+        if any(v is not None and not isinstance(v, str) for v in row):
+            raise ValueError('Table cells must be strings or null')
+    return columns, rows
 
 
-def total(segments):
-    values, anchors, unknown = [], [], []
-    for s in segments:
-        t = s.text.strip()
-        label = re.match(rf'^{TOTAL_LABEL}(?:\s*[:：]\s*|\s+|$)', fold(t))
-        if label:
-            rest = t[label.end():].strip()
-            if not rest:
-                anchors.append(s)
-            elif re.fullmatch(MONEY, rest, re.I):
-                values.append((s, rest, True))
+def put(target, name, value, diagnostics, path):
+    if name not in target:
+        target[name] = value
+    elif target[name] != value:
+        # A flat JSON object cannot represent two distinct values under one key.
+        target[name] = None
+        diagnostics.append(f'conflicting_literal_key: {path}{name}')
+
+
+def induction(nodes, diagnostics, unnamed_product_key='hang_hoa', path='', root=True):
+    target = {}
+    for node in nodes:
+        kind = node['type']
+        if kind in REGIONS:
+            if not root:
+                diagnostics.append(f'nested_reserved_region: {path}{kind}')
+                continue
+            if kind == 'header':
+                parts = [scalar(p) for p in node['parts']]
+                value = ' '.join(p for p in parts if p is not None)
             else:
-                unknown.append(t)
-        elif re.fullmatch(MONEY, t, re.I):
-            values.append((s, t, False))
-        elif t:
-            unknown.append(t)
-    # An explicit final-total label can resolve competing standalone payment amounts.
-    matched = []
-    for s, value, inline in values:
-        if inline or any(abs(s.cy-a.cy) <= 0.75*max(s.bbox[3], a.bbox[3]) and s.bbox[0] >= a.bbox[0]+a.bbox[2]*0.8 for a in anchors):
-            matched.append(value)
-    if len(set(matched)) == 1:
-        return matched[0], None
-    if matched or anchors or unknown or len(set(v for _, v, _ in values)) != 1:
-        return None, 'ambiguous_or_unsupported_total'
-    return values[0][1], None
+                value = scalar(node)
+            if value:
+                name = REGIONS[kind]
+                target[name] = ' '.join(filter(None, (target.get(name), value)))
+        elif kind == 'field':
+            name = key(node.get('label'))
+            if name and node.get('state') != 'absent':
+                if name in REGIONS.values():
+                    diagnostics.append(f'reserved_key_collision: {path}{name}')
+                    continue
+                put(target, name, scalar(node), diagnostics, path)
+        elif kind == 'section':
+            name = key(node.get('label', node.get('title')))
+            if name and name not in REGIONS.values():
+                put(target, name, induction(children(node), diagnostics, unnamed_product_key, path+name+'.', False), diagnostics, path)
+            else:
+                diagnostics.append(f'unlabelled_or_reserved_section: {path}')
+        elif kind == 'table':
+            columns, rows = table_data(node)
+            name = key(node.get('title'))
+            named_columns = [(i, key(c.get('label'))) for i, c in enumerate(columns) if key(c.get('label'))]
+            if not name and node.get('concept') == 'product_table' and named_columns:
+                name = unnamed_product_key or ''
+            if not name or name in REGIONS.values():
+                diagnostics.append(f'unnamed_or_reserved_table: {path}{node.get("concept")}')
+                continue
+            result = []
+            for i, row in enumerate(rows):
+                item = {}
+                for j, label in named_columns:
+                    put(item, label, row[j], diagnostics, f'{path}{name}[{i}].')
+                if item:
+                    result.append(item)
+            put(target, name, result, diagnostics, path)
+        else:
+            raise ValueError(f'Unsupported node type: {kind}')
+    return target
 
 
-def extract(segments):
-    grouped = defaultdict(list)
-    for s in segments:
-        grouped[s.category].append(s)
-    fields, issues = {}, {}
-    for category, concept, prefix in [
-        ('SELLER', 'seller_name', r'^(?:ten\s+(?:cua hang|dai ly|nguoi ban)|seller)\s*(?::\s*|$)'),
-        ('ADDRESS', 'seller_address', r'^(?:dia chi(?: dai ly| cua hang)?|d\s*[/\.]?\s*c|address)\s*(?::\s*|$)')]:
-        if category not in grouped:
+def prepare_nodes(nodes, diagnostics):
+    """Attach explicitly indexed supplemental fields to their logical product rows."""
+    nodes = deepcopy(nodes)
+    for node in nodes:
+        if node['type'] == 'section':
+            node['children'] = prepare_nodes(children(node), diagnostics)
+        elif node['type'] == 'table' and node.get('state') == 'uncertain':
+            diagnostics.append('table_uncertainty_not_cell_localized')
+    tables = [n for n in nodes if n['type'] == 'table' and n.get('concept') == 'product_table']
+    result = []
+    for node in nodes:
+        match = re.fullmatch(r'product_row_(\d+)', node.get('role') or '')
+        if node['type'] != 'field' or not match:
+            result.append(node)
             continue
-        value = joined(grouped[category], prefix)
-        if value:
-            fields[concept] = value
+        i = int(match[1]) - 1
+        if len(tables) != 1 or not 0 <= i < len(tables[0]['rows']):
+            diagnostics.append('unresolved_product_row_association')
+            continue
+        table = tables[0]
+        columns, rows = table_data(table)
+        spec = {'label': node.get('label'), 'concept': node.get('concept')}
+        if spec not in columns:
+            columns.append(spec)
+            for row in rows:
+                row.append(None)
+        j = columns.index(spec)
+        value = scalar(node)
+        if rows[i][j] is not None and rows[i][j] != value:
+            rows[i][j] = None
+            diagnostics.append('conflicting_supplemental_value')
         else:
-            issues[concept] = 'missing_or_ambiguous_lines'
-    if grouped['TIMESTAMP']:
-        result, issue = timestamp(grouped['TIMESTAMP'])
-        if result:
-            fields[result[0]] = result[1]
-        else:
-            issues['timestamp'] = issue
-    if grouped['TOTAL_COST']:
-        value, issue = total(grouped['TOTAL_COST'])
-        if value:
-            fields['total_amount'] = value
-        else:
-            issues['total_amount'] = issue
-    return fields, issues
+            rows[i][j] = value
+    return result

@@ -1,52 +1,40 @@
-"""Parse the original labelled CSV; never read validation placeholders as targets."""
-import ast
-import csv
-from dataclasses import dataclass
+"""Read independent visual reviews and inventory the original image folders."""
 from pathlib import Path
+from src.data_generation.normalization import strict_loads
 
-CATEGORIES = {'SELLER': 15, 'ADDRESS': 16, 'TIMESTAMP': 17, 'TOTAL_COST': 18}
-
-@dataclass(frozen=True)
-class Segment:
-    text: str
-    category: str
-    bbox: tuple
-
-    @property
-    def cy(self):
-        return self.bbox[1] + self.bbox[3] / 2
+EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
 
 
-def locate(raw):
+def inventory(raw):
     raw = Path(raw)
-    csvs = sorted(raw.rglob('mcocr_train_df.csv'))
-    dirs = sorted(p for p in raw.rglob('train_images') if p.is_dir() and any(x.is_file() and x.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp') for x in p.iterdir()))
-    if len(csvs) != 1 or len(dirs) != 1:
-        raise ValueError(f'Expected one training CSV and one original train_images leaf; found {csvs}, {dirs}')
-    return csvs[0], dirs[0]
+    images = {}
+    for folder in ('train_images', 'val_images'):
+        outer = raw / folder
+        for directory in (outer, outer / folder):
+            if directory.is_dir():
+                for path in sorted(directory.iterdir()):
+                    if path.is_file() and path.suffix.lower() in EXTENSIONS:
+                        images[path.relative_to(raw).as_posix()] = path
+    return images
 
 
-def read_csv(path):
-    with Path(path).open(encoding='utf-8-sig', newline='') as f:
-        yield from csv.DictReader(f)
-
-
-def parse(row):
-    if not row['anno_texts'].strip():
-        raise ValueError('empty_annotation')
-    texts = row['anno_texts'].split('|||')
-    labels = row['anno_labels'].split('|||')
-    polygons = ast.literal_eval(row['anno_polygons'])
-    if not len(texts) == len(labels) == len(polygons) == int(row['anno_num']):
-        raise ValueError('alignment_mismatch')
-    result = []
-    for text, label, polygon in zip(texts, labels, polygons):
-        if label == 'TOTAL_TOTAL_COST':
-            label = 'TOTAL_COST'
-        if CATEGORIES.get(label) != polygon['category_id']:
-            raise ValueError('category_mismatch')
-        x, y, w, h = polygon['bbox']
-        if w <= 0 or h <= 0:
-            raise ValueError('invalid_bbox')
-        result.append(Segment(text.strip(), label, (x, y, w, h)))
-    return result
+def read_reviews(path):
+    reviews = {}
+    with Path(path).open(encoding='utf-8-sig') as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            row = strict_loads(line)
+            name = row['image'].replace('\\', '/')
+            parts = name.split('/')
+            if (len(parts) not in (2, 3) or parts[0] not in ('train_images', 'val_images')
+                or (len(parts) == 3 and parts[1] != parts[0])
+                or any(p in ('', '.', '..') or ':' in p for p in parts)
+                or Path(name).suffix.lower() not in EXTENSIONS):
+                raise ValueError(f'Invalid image path at review line {number}: {name}')
+            if name in reviews:
+                raise ValueError(f'Duplicate review image: {name}')
+            if not isinstance(row['nodes'], list) or not isinstance(row.get('issues', []), list):
+                raise ValueError(f'Invalid nodes/issues at line {number}')
+            reviews[name] = row
+    return reviews

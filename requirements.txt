@@ -3,6 +3,7 @@ Pillow>=10
 Jinja2>=3.1
 playwright>=1.45
 Faker
+opencv-python==4.13.0.92
 
 # Data processing and analysis
 numpy

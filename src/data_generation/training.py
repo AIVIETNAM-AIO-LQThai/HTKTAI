@@ -51,7 +51,11 @@ def build_messages(record,image,prompts,include_target=True):
         part='part1'; user=prompts['part1_user'].replace('{schema}',record['schema_json'])
     elif task=='part2_schema_induction':
         part='part2'; user=prompts['part2_user']
-    else: raise ValueError(f'Unknown task: {task}')
+    else:
+        from src.data_adapters.mcocr.grounding import AUX_TASKS, auxiliary_messages
+        if task not in AUX_TASKS:
+            raise ValueError(f'Unknown task: {task}')
+        return auxiliary_messages(record,image,include_target)
     result=[{'role':'system','content':prompts[part+'_system']},{'role':'user','content':[{'type':'image','image':image},{'type':'text','text':user}]}]
     if include_target: result.append({'role':'assistant','content':record['ground_truth_json']})
     return result

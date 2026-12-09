@@ -1,0 +1,22 @@
+# Document generation and rendering
+Pillow>=10
+Jinja2>=3.1
+playwright>=1.45
+Faker
+
+# Data processing and analysis
+numpy
+pandas
+
+# Visualization and dataset inspection
+matplotlib
+
+# Progress monitoring
+tqdm
+
+# Notebook environment
+jupyter
+ipykernel
+
+# Dataset validation
+jsonschema

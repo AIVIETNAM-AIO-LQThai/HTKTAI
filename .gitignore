@@ -1,4 +1,10 @@
 *.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
 *.csv
 *.tsv
 *.json
+*.log
+*.pkl

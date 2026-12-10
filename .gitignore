@@ -8,3 +8,5 @@
 *.json
 *.log
 *.pkl
+*.txt
+*.zip

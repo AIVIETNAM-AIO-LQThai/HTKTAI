@@ -1,4 +1,4 @@
-"""Spatial supervision from available adapted MC-OCR receipts, not the raw inventory."""
+"""Full-document spatial supervision; OCR crops are alignment evidence only."""
 import json
 import re
 import unicodedata
@@ -58,7 +58,7 @@ def load_resources(raw):
     missing_adapted = []
     for row in jsonl(adapted / 'annotations.jsonl'):
         p = adapted / row['image']
-        if not p.resolve().is_relative_to(adapted.resolve()):
+        if not p.resolve().is_relative_to((adapted / 'images').resolve()):
             raise ValueError(f'Invalid adapted path: {p}')
         if p.stem in images:
             raise ValueError(f'Duplicate adapted stem: {p.stem}')
@@ -419,11 +419,11 @@ def numeric_ambiguity(text, refs):
     return any(key(r['text']) in {'-'+magnitude,'- '+magnitude,'+'+magnitude} and key(r['text'])!=t for r in refs)
 
 
-def process_document(resources, stem, allow_manifest_only=False, use_registration=True,
+def process_document(resources, stem, use_registration=True,
                      min_crop_similarity=.78, crop_margin=.10, max_grounding=12, max_layout=6, max_regional_ocr=8):
     idx=resources['indexes']; image=resources['images'][stem]; im=pixels(image)
     refs=reviewed_evidence(resources['reviews'].get(stem,{}))
-    stats=Counter(); regions=[]; crops=[]; proposals=defaultdict(list)
+    stats=Counter(); regions=[]; proposals=defaultdict(list)
     rot=idx['rotation_images'].get(stem); coords=idx['rotation_boxes'].get(stem)
     if rot and coords:
         source=pixels(rot)
@@ -477,15 +477,13 @@ def process_document(resources, stem, allow_manifest_only=False, use_registratio
             stats['missing_crop']+=1
             continue
         verified=corroborated(text,refs)
-        if not verified and not allow_manifest_only:
+        if not verified:
             stats['uncorroborated_crop']+=1
             continue
         crop=gray(pixels(path))
         scores=sorted(((crop_similarity(crop,rect),i) for i,rect in enumerate(rectified)),reverse=True)
         match=bool(scores and scores[0][0]>=min_crop_similarity and (len(scores)==1 or scores[0][0]-scores[1][0]>=crop_margin))
-        if verified or allow_manifest_only:
-            crops.append((path,{'task':'text_recognition','schema':None,'ground_truth':{'text':text}},'review_corroborated' if verified else 'manifest_only'))
-        if match and verified:
+        if match:
             proposals[scores[0][1]].append((text,'crop_review_match'))
             stats['crop_spatial_matches']+=1
         else:
@@ -499,7 +497,7 @@ def process_document(resources, stem, allow_manifest_only=False, use_registratio
         regions[i]['evidence']=[source for _,source in items]
     stats['grounded_regions']=sum('text' in r for r in regions)
     anns=make_annotations(im,regions,refs,max_grounding,max_layout,max_regional_ocr)
-    return {'image':image,'im':im,'regions':regions,'annotations':anns,'crops':crops,'stats':dict(stats)}
+    return {'image':image,'im':im,'regions':regions,'annotations':anns,'stats':dict(stats)}
 
 
 def manual_regions(path, resources):
@@ -532,15 +530,17 @@ def build(resources, output, region_reviews=None, **kwargs):
         raise ValueError('Use MC-OCR/grounding as the dedicated output')
     output.mkdir(exist_ok=True)
     manual=manual_regions(region_reviews or resources['raw']/'grounding_reviews.jsonl',resources)
-    tasks=Counter(); total=Counter(); parents=[]; diagnostics=[]; records=[]
-    def emit(path,anns,parent,evidence):
+    tasks=Counter(); total=Counter(); diagnostics=[]; records=[]
+    allowed={p.resolve() for p in resources['images'].values()}
+    def emit(path,anns):
+        if path.resolve() not in allowed or not path.resolve().is_relative_to((resources['raw']/'adapted'/'images').resolve()):
+            raise ValueError(f'Non-adapted training image: {path}')
         unique={compact(a):a for a in anns}
         if not unique:
             return
         image=Path(os.path.relpath(path,output)).as_posix()
         records.append({'image':image,'annotations':[{'id':i,**a} for i,a in enumerate(unique.values(),1)]})
         tasks.update(a['task'] for a in unique.values())
-        parents.append({'image':image,'parent_document':parent,'evidence':evidence})
     for stem,image in resources['images'].items():
         parent=Path(os.path.relpath(image,resources['raw'])).as_posix()
         try:
@@ -548,33 +548,38 @@ def build(resources, output, region_reviews=None, **kwargs):
         except (OSError,ValueError,cv2.error) as exc:
             diagnostics.append({'image':parent,'error':str(exc)})
             total['processing_errors']+=1
-            emit(image,manual.get(stem,[]),parent,'manual')
+            emit(image,manual.get(stem,[]))
             continue
         total.update(result['stats'])
         diagnostics.append({'image':parent,**result['stats']})
-        emit(image,result['annotations']+manual.get(stem,[]),parent,'aligned_candidates_and_manual_regions')
-        for crop,ann,evidence in result['crops']:
-            emit(crop,[ann],parent,evidence)
+        emit(image,result['annotations']+manual.get(stem,[]))
+    if any(a['task']=='text_recognition' and not (a.get('schema') or {}).get('bbox')
+           for r in records for a in r['annotations']):
+        raise ValueError('Full-document recognition requires a region bbox')
     if len({r['image'] for r in records})!=len(records):
         raise ValueError('Duplicate output image paths')
     if not records:
         raise ValueError('No supported auxiliary targets; check inventory and alignment. Existing exports unchanged.')
     # Stage files before replacing existing exports. Do not alter source data or extraction annotations.
     with TemporaryDirectory(dir=output) as tmp:
-        for name,rows in [('annotations.jsonl',records),('parents.jsonl',parents),('diagnostics.jsonl',diagnostics)]:
+        for name,rows in [('annotations.jsonl',records),('diagnostics.jsonl',diagnostics)]:
             p=Path(tmp)/name
             with p.open('w',encoding='utf8',newline='\n') as f:
                 for row in rows:
                     f.write(compact(row)+'\n')
             p.replace(output/name)
-    return {'adapted_parents':len(resources['images']),'exported_parent_documents':len({p['parent_document'] for p in parents}),
+    # The legacy crop-parent manifest is obsolete once all outputs are full receipts.
+    (output/'parents.jsonl').unlink(missing_ok=True)
+    return {'adapted_parents':len(resources['images']),'exported_parent_documents':len(records),
             'output_images':len(records),'task_counts':dict(tasks),'diagnostics':dict(total)}
 
 
 def auxiliary_messages(record,image,include_target=True):
     task=record['task']; schema=json.loads(record['schema_json']) if record.get('schema_json') else None
+    if task=='text_recognition' and not (schema or {}).get('bbox'):
+        raise ValueError('Full-document recognition requires a region bbox; regenerate legacy grounding exports')
     prompts={
-        'text_recognition':'Transcribe the exact visible text of the image, or only the specified region if a bbox is supplied. Return {"text": "..."}. Do not correct spelling or infer hidden text.',
+        'text_recognition':'Transcribe only the exact visible text in the specified region of the full document. Return {"text": "..."}. Do not correct spelling or infer hidden text.',
         'text_grounding':'Locate the requested visible text or semantic value. For one_visible_occurrence, return one matching visible occurrence; for semantic_value, use the concept, label and role to locate the value only. Return {"bbox": [x1,y1,x2,y2]}.',
         'layout_grounding':'For label_value, locate the value associated with the given label region; return {"value_bbox": [...]}. For same_row, use the anchor region and return only the requested cell concepts in the same logical row as {"cells": [{"concept": "...", "bbox": [...]}]}. For same_column, select only the candidate boxes belonging to the given heading and return {"cell_bboxes": [...]}.',
         'relevance_classification':'Is the specified region meaningful target-document content for extraction, rather than external advertising, watermarks or decorative noise? Return {"relevance": "relevant"} or {"relevance": "irrelevant"}.',

@@ -58,12 +58,16 @@ def main():
         assert alignment(np.array(image),np.array(image))[1]=='same_raster'
         result=process_document(resources,stem)
         assert result['stats']['grounded_regions']==4
+        assert 'crops' not in result
+        assert result['stats']['crop_spatial_matches']==1
         targets={a['schema']['concept']:a['ground_truth']['bbox'] for a in result['annotations'] if a['task']=='text_grounding' and a['schema'].get('mode')=='semantic_value'}
         assert targets['total_amount']==[583,159,900,250] and targets['card_payment']==[583,386,900,477]
         manual=raw/'grounding_reviews.jsonl'
         manual.write_text(compact({'image':f'adapted/images/{stem}.png','regions':[{'bbox':[10,10,100,100],'relevance':'irrelevant','visibility':'empty'}]}))
         output=raw/'grounding'
         old=(adapted/'annotations.jsonl').read_bytes()
+        output.mkdir()
+        (output/'parents.jsonl').write_text('legacy crop mapping')
         stats=build(resources,output,manual)
         assert stats['exported_parent_documents']==1
         assert stats['task_counts']['relevance_classification']==stats['task_counts']['occlusion_detection']==1
@@ -72,7 +76,23 @@ def main():
         assert (output/'annotations.jsonl').read_bytes()==first
         assert (adapted/'annotations.jsonl').read_bytes()==old
         assert all((output/r['image']).is_file() for r in jsonl(output/'annotations.jsonl'))
-        assert len(jsonl(output/'parents.jsonl'))==stats['output_images']
+        assert not (output/'parents.jsonl').exists()
+        rows=jsonl(output/'annotations.jsonl')
+        assert stats['output_images']==len(rows)==1
+        assert (output/rows[0]['image']).resolve()==(adapted/'images'/f'{stem}.png').resolve()
+        assert all(a['schema']['bbox'] for a in rows[0]['annotations'] if a['task']=='text_recognition')
+        assert stats['task_counts']['text_recognition']==4
+        # A valid crop alone cannot generate a model input without a spatial match.
+        saved=resources['indexes']['rotation_boxes'].pop(stem)
+        unmatched=process_document(resources,stem)
+        assert unmatched['annotations']==[] and unmatched['stats']['crop_spatial_unresolved']==1
+        resources['indexes']['rotation_boxes'][stem]=saved
+        # Crop evidence alone can corroborate a region, even without KIE.
+        saved=resources['indexes']['kie_boxes'].pop(stem)
+        crop_evidence=process_document(resources,stem)
+        assert crop_evidence['stats']['grounded_regions']==1
+        assert any(a['task']=='text_recognition' and a['ground_truth']=={'text':'Total'} for a in crop_evidence['annotations'])
+        resources['indexes']['kie_boxes'][stem]=saved
         for record in read_records(output):
             msg=build_messages(record,str(output/record['image']),{})
             assert json.loads(msg[-1]['content'])==json.loads(record['ground_truth_json'])

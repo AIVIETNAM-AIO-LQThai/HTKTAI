@@ -51,9 +51,43 @@ def index(path, extensions):
     return out
 
 
-def load_resources(raw):
+def resolve_review_file(raw, split, review_file=None):
+    """Same split membership rule as notebook 04; never pool document reviews."""
     raw = Path(raw)
+    folder_name = f'{split}_images'
+    def belongs(path):
+        rows = jsonl(path)
+        return bool(rows) and all(isinstance(r.get('nodes'), list) and
+            r['image'].replace('\\', '/').split('/')[0] == folder_name for r in rows)
+    if review_file is not None:
+        path = raw / review_file
+        if not belongs(path):
+            raise ValueError(f'{path}: expected only {folder_name} reviews')
+        return path
+    matches = []
+    for path in sorted(raw.glob('*.jsonl')):
+        if 'review' not in path.stem.lower():
+            continue
+        try:
+            if belongs(path):
+                matches.append(path)
+        except (ValueError, KeyError, TypeError):
+            continue
+    if len(matches) != 1:
+        raise ValueError(f'{split}: expected one root review file; found {matches}. Set REVIEW_FILES explicitly.')
+    return matches[0]
+
+
+def load_resources(raw, split=None, review_file=None):
+    raw = Path(raw)
+    if split not in (None, 'train', 'val'):
+        raise ValueError(f'Unknown MC-OCR split: {split}')
     adapted = raw / 'adapted'
+    if split is not None:
+        adapted = adapted / split
+        review_path = resolve_review_file(raw, split, review_file)
+    else:
+        review_path = raw / (review_file or 'reviews.jsonl')
     images = {}
     missing_adapted = []
     for row in jsonl(adapted / 'annotations.jsonl'):
@@ -67,7 +101,7 @@ def load_resources(raw):
         else:
             missing_adapted.append(row['image'])
     reviews = {}
-    for row in jsonl(raw / 'reviews.jsonl'):
+    for row in jsonl(review_path):
         stem = Path(row['image'].replace('\\', '/')).stem
         if stem not in images:
             continue
@@ -101,7 +135,8 @@ def load_resources(raw):
             crops[parent][stem] = text
     for parent, stem in conflicts:
         crops[parent].pop(stem, None)
-    return {'raw': raw, 'images': images, 'reviews': reviews, 'paths': paths,
+    return {'raw': raw, 'split': split, 'adapted': adapted, 'review_path': review_path,
+            'images': images, 'reviews': reviews, 'paths': paths,
             'indexes': indexes, 'manifests': crops, 'manifest_conflicts': len(conflicts),
             'missing_adapted': missing_adapted}
 
@@ -506,7 +541,12 @@ def manual_regions(path, resources):
     if not Path(path).is_file():
         return out
     for row in jsonl(path):
-        stem=Path(row['image'].replace('\\','/')).stem
+        name = row['image'].replace('\\', '/')
+        parts = Path(name).parts
+        split = resources.get('split')
+        if split is not None and len(parts) >= 2 and parts[0] == 'adapted' and parts[1] in ('train', 'val') and parts[1] != split:
+            continue
+        stem=Path(name).stem
         if stem not in resources['images']:
             continue
         for reg in row['regions']:
@@ -526,14 +566,19 @@ def manual_regions(path, resources):
 
 def build(resources, output, region_reviews=None, **kwargs):
     output=Path(output)
-    if output.resolve()!= (resources['raw']/'grounding').resolve():
-        raise ValueError('Use MC-OCR/grounding as the dedicated output')
-    output.mkdir(exist_ok=True)
-    manual=manual_regions(region_reviews or resources['raw']/'grounding_reviews.jsonl',resources)
+    split = resources.get('split')
+    expected = resources['raw'] / 'grounding'
+    if split is not None:
+        expected = expected / split
+    if output.resolve() != expected.resolve():
+        raise ValueError(f'Use {expected} as the dedicated output')
+    output.mkdir(parents=True, exist_ok=True)
+    default_manual = 'grounding_reviews.jsonl' if split is None else f'grounding_reviews_{split}.jsonl'
+    manual=manual_regions(region_reviews or resources['raw']/default_manual,resources)
     tasks=Counter(); total=Counter(); diagnostics=[]; records=[]
     allowed={p.resolve() for p in resources['images'].values()}
     def emit(path,anns):
-        if path.resolve() not in allowed or not path.resolve().is_relative_to((resources['raw']/'adapted'/'images').resolve()):
+        if path.resolve() not in allowed or not path.resolve().is_relative_to((resources['adapted']/'images').resolve()):
             raise ValueError(f'Non-adapted training image: {path}')
         unique={compact(a):a for a in anns}
         if not unique:
@@ -558,8 +603,11 @@ def build(resources, output, region_reviews=None, **kwargs):
         raise ValueError('Full-document recognition requires a region bbox')
     if len({r['image'] for r in records})!=len(records):
         raise ValueError('Duplicate output image paths')
-    if not records:
+    if not records and split is None:
         raise ValueError('No supported auxiliary targets; check inventory and alignment. Existing exports unchanged.')
+    if not records and total['processing_errors']:
+        raise ValueError(f'{split}: no targets and processing errors; existing exports unchanged.')
+    # A split can legitimately have no matching auxiliary resources. Export an empty manifest.
     # Stage files before replacing existing exports. Do not alter source data or extraction annotations.
     with TemporaryDirectory(dir=output) as tmp:
         for name,rows in [('annotations.jsonl',records),('diagnostics.jsonl',diagnostics)]:

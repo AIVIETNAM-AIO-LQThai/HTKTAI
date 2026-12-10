@@ -1,6 +1,7 @@
 """Local smoke tests: no original MC-OCR files are required."""
 import json
 import sys
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -99,7 +100,51 @@ def main():
         msg=build_messages({'task':'part1_schema_guided','schema_json':'{"a":"string | null"}','ground_truth_json':'{"a":null}'},'image',{'part1_system':'system','part1_user':'{schema}'})
         assert msg[-1]['content']=='{"a":null}'
         assert len(msg)==3
-    print('Grounding smoke tests passed.')
+        # Split-specific exports use only their own adapted manifest and review file.
+        train = adapted / 'train'
+        val = adapted / 'val'
+        for folder, name in ((train, stem), (val, 'val_receipt')):
+            (folder/'images').mkdir(parents=True)
+            image.save(folder/'images'/f'{name}.png')
+            (folder/'annotations.jsonl').write_text(compact({'image':f'images/{name}.png','annotations':[]}))
+        (raw/'reviews.jsonl').rename(raw/'reviews_train.jsonl')
+        val_review = {**review, 'image':'val_images/val_receipt.png'}
+        (raw/'reviews_val.jsonl').write_text(compact(val_review))
+        for folder, ext in ((rot/'imgs','.png'), (rot/'txt','.txt'), (kie/'images','.png'), (kie/'boxes_and_transcripts','.tsv')):
+            shutil.copyfile(folder/f'{stem}{ext}', folder/f'val_receipt{ext}')
+        before = {s: (adapted/s/'annotations.jsonl').read_bytes() for s in ('train','val')}
+        for split, name in (('train',stem),('val','val_receipt')):
+            res = load_resources(raw, split=split)
+            assert set(res['images']) == set(res['reviews']) == {name}
+            assert res['review_path'].name == f'reviews_{split}.jsonl'
+            dest = raw/'grounding'/split
+            split_stats = build(res,dest)
+            assert split_stats['output_images']==1
+            entries = jsonl(dest/'annotations.jsonl')
+            assert entries[0]['image']==f'../../adapted/{split}/images/{name}.png'
+            assert all(a['schema']['bbox'] for a in entries[0]['annotations'] if a['task']=='text_recognition')
+            assert (adapted/split/'annotations.jsonl').read_bytes()==before[split]
+            assert jsonl(dest/'diagnostics.jsonl')[0]['image']==f'adapted/{split}/images/{name}.png'
+            try:
+                build(res,raw/'grounding'/('val' if split=='train' else 'train'))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Cross-split output must be rejected')
+        try:
+            load_resources(raw,split='val',review_file='reviews_train.jsonl')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Cross-split review must be rejected')
+        # A validation split with no auxiliary evidence still exports its diagnostics.
+        res = load_resources(raw,split='val')
+        res['indexes']['rotation_boxes'].pop('val_receipt')
+        assert build(res,raw/'grounding'/'val')['output_images']==0
+        assert jsonl(raw/'grounding'/'val'/'annotations.jsonl')==[]
+        assert len(jsonl(raw/'grounding'/'val'/'diagnostics.jsonl'))==1
+        assert len(jsonl(raw/'grounding'/'train'/'annotations.jsonl'))==1
+    print('Grounding smoke tests passed, including separate train/val exports.')
 
 
 if __name__=='__main__':

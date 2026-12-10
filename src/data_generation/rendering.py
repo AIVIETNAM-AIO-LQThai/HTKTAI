@@ -5,7 +5,8 @@ from itertools import groupby
 from PIL import Image,ImageFilter
 from jinja2 import Environment,FileSystemLoader,select_autoescape
 from playwright.sync_api import sync_playwright
-from .models import Field,Region,Section,Table,walk
+from .models import Field,Region,Section,Table,Decoration,walk
+from .grounding import augment
 
 class Renderer:
     def __init__(self,templates,config):
@@ -29,12 +30,22 @@ class Renderer:
         groups=[{'kind':kind,'nodes':list(nodes)} for kind,nodes in groupby(doc.nodes,key=lambda n:'fields' if isinstance(n,Field) else 'sections' if isinstance(n,Section) else 'other')]
         html=self.env.get_template('document.html').render(**spec,groups=groups)
         self.page.set_content(html); self.page.evaluate('document.fonts.ready')
-        evidence=self.page.locator('[data-ref]').evaluate_all('els => els.map(e => {const r=e.getBoundingClientRect(), d=e.dataset; return {node_id:d.ref,component:d.component,row_id:d.row||null,column_id:d.column||null,state:d.state||null,text:e.innerText,bbox:[Math.floor(r.left),Math.floor(r.top),Math.ceil(r.right),Math.ceil(r.bottom)],overflow:e.scrollWidth>e.clientWidth+2};})')
+        evidence=self.page.locator('[data-ref]').evaluate_all("""els => els.map(e => {
+            const r=e.getBoundingClientRect(), d=e.dataset, origin=document.querySelector('#document').getBoundingClientRect();
+            const coords=q=>[Math.floor(q.left-origin.left),Math.floor(q.top-origin.top),Math.ceil(q.right-origin.left),Math.ceil(q.bottom-origin.top)];
+            const walker=document.createTreeWalker(e,NodeFilter.SHOW_TEXT); let t, rects=[];
+            while(t=walker.nextNode()) { if(!t.textContent.trim()) continue; const range=document.createRange(); range.selectNodeContents(t); rects.push(...Array.from(range.getClientRects()).filter(q=>q.width>0&&q.height>0).map(coords)); }
+            rects.sort((a,b)=>a[1]-b[1]||a[0]-b[0]); const lines=[];
+            for(const b of rects) {const last=lines[lines.length-1]; if(last && Math.min(last[3],b[3])>Math.max(last[1],b[1])) {last[0]=Math.min(last[0],b[0]);last[1]=Math.min(last[1],b[1]);last[2]=Math.max(last[2],b[2]);last[3]=Math.max(last[3],b[3]);} else lines.push(b);}
+            const box=lines.length?[Math.min(...lines.map(b=>b[0])),Math.min(...lines.map(b=>b[1])),Math.max(...lines.map(b=>b[2])),Math.max(...lines.map(b=>b[3]))]:coords(r);
+            return {node_id:d.ref,component:d.component,row_id:d.row||null,column_id:d.column||null,state:d.state||null,text:e.innerText,bbox:box,element_bbox:coords(r),line_bboxes:lines,overflow:e.scrollWidth>e.clientWidth+2};
+        })""")
         bbox=self.page.locator('#document').bounding_box(); w,h=round(bbox['width']),round(bbox['height'])
         expected={}
         for n in walk(doc.nodes):
             if isinstance(n,Field): expected[(n.node_id,'label',None,None)]=n.label.text+spec['delimiter']; expected[(n.node_id,'value',None,None)]=n.value.display_value or ('................' if n.value.empty_style=='dotted' else '')
             elif isinstance(n,Region): expected[(n.node_id,'text',None,None)]=' '.join(n.lines)
+            elif isinstance(n,Decoration): expected[(n.node_id,'decoration',None,None)]=n.text
             elif isinstance(n,Section): expected[(n.node_id,'heading',None,None)]=n.heading.text
             elif isinstance(n,Table):
                 expected[(n.node_id,'title',None,None)]=n.title.text
@@ -46,6 +57,7 @@ class Renderer:
         for e in evidence:
             key=(e['node_id'],e['component'],e['row_id'],e['column_id']); x1,y1,x2,y2=e['bbox']
             if key in observed or min(x1,y1)<0 or x2>w+1 or y2>h+1 or e['overflow'] or (x2<=x1 or y2<=y1) and e['state']!='empty': raise ValueError(f'Invalid rendering geometry {key}: {e}')
+            e['bbox']=[max(0,x1),max(0,y1),min(w,x2),min(h,y2)]; e['line_bboxes']=[[max(0,a),max(0,b),min(w,c),min(h,d)] for a,b,c,d in e['line_bboxes']]; e['relevance']='irrelevant' if e['component']=='decoration' else 'relevant'
             observed[key]=' '.join(e['text'].split()); e['visibility']='empty' if e['state']=='empty' else 'visible'; del e['overflow']
         if observed!={k:' '.join(v.split()) for k,v in expected.items()}: raise ValueError('Rendered DOM text does not match canonical source')
         output=Path(output); output.parent.mkdir(parents=True,exist_ok=True); self.page.locator('#document').screenshot(path=str(output))
@@ -56,5 +68,6 @@ class Renderer:
         elif not negative and r.random()<self.cfg['mild_augmentation_probability']:
             # Preserve coordinates and use only mild blur; do not crop or erase any text.
             im=Image.open(output).convert('RGB'); im=im.filter(ImageFilter.GaussianBlur(.35)); im.save(output); augmentation='mild_blur'
-        spec['augmentation']=augmentation; spec['height']=h
+        (w,h),interventions=augment(doc,output,evidence,self.cfg,seed+1)
+        spec['augmentation']=augmentation; spec['height']=h; spec['interventions']=interventions
         return {'image_id':image_id,'document_id':doc.document_id,'width':w,'height':h,'render_spec':spec,'evidence':evidence}

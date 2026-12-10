@@ -61,7 +61,7 @@ def main():
                 variants+=1
         except ValueError as e: errors.append(str(e))
         docs.append(doc)
-    assert computed=={True,False}; assignment=splits_for(docs,cfg); assert len(assignment)==300 and set(assignment.values())=={'train','validation','test'}
+    assert computed=={True,False}; assignment=splits_for(docs,{**cfg,'splits':{'train':.8,'validation':.1,'test':.1},'holdout_families':[]}); assert len(assignment)==300 and set(assignment.values())=={'train','validation','test'}
     print(f'PASS: independent rulebook fixtures; 300/300 canonical documents; {variants} valid counterfactuals; {len(errors)} candidate counterfactual rejections.')
     if errors: print('Expected candidate rejection examples:',errors[:3])
 

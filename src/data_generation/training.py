@@ -52,9 +52,6 @@ def build_messages(record,image,prompts,include_target=True):
     elif task=='part2_schema_induction':
         part='part2'; user=prompts['part2_user']
     else:
-        from src.data_adapters.mcocr.grounding import AUX_TASKS, auxiliary_messages
-        if task not in AUX_TASKS:
-            raise ValueError(f'Unknown task: {task}')
         return auxiliary_messages(record,image,include_target)
     result=[{'role':'system','content':prompts[part+'_system']},{'role':'user','content':[{'type':'image','image':image},{'type':'text','text':user}]}]
     if include_target: result.append({'role':'assistant','content':record['ground_truth_json']})
@@ -74,3 +71,34 @@ def export_hf(dataset_root, destination):
     names = sorted({r['split'] for r in read_images(root) if 'split' in r}) if (root/'annotations.jsonl').is_file() else [p.stem for p in sorted((root/'splits').glob('*.jsonl'))]
     dataset = DatasetDict({name: make(name) for name in names}) if names else make()
     dataset.save_to_disk(str(destination))
+
+
+AUX_TASKS = {'text_recognition','text_grounding','layout_grounding','relevance_classification','occlusion_detection'}
+
+
+def auxiliary_messages(record,image,include_target=True):
+    task=record['task']; schema=json.loads(record['schema_json']) if record.get('schema_json') else None
+    if task not in AUX_TASKS: raise ValueError(f'Unknown task: {task}')
+    if task=='text_recognition' and not (schema or {}).get('bbox'):
+        raise ValueError('Full-document recognition requires a region bbox')
+    instructions={
+        'text_recognition':'Transcribe only the exact visible text in the specified region. Return {"text":"..."}. Do not correct spelling or infer hidden text.',
+        'text_grounding':'Locate the requested visible text or semantic value. For one_visible_occurrence, return any matching visible occurrence; for semantic_value, use concept, label and role to locate the value. Return {"bbox":[x1,y1,x2,y2]}.',
+        'relevance_classification':'Is the specified region meaningful target-document content for extraction rather than external advertising, watermark or decorative noise? Return {"relevance":"relevant"} or {"relevance":"irrelevant"}.',
+        'occlusion_detection':'Assess the specified region. Return {"visibility":"readable"}, "partially_occluded", "fully_occluded", "unreadable", or "empty" using the same JSON key.'}
+    relations={
+        'label_value':'Locate the value associated with the label region. Return {"value_bbox":[...]}.',
+        'same_row':'Use the anchor region and return the requested cell concepts in the same logical row as {"cells":[{"concept":"...","bbox":[...]}]}.',
+        'same_column':'Select candidate boxes belonging to the given heading. Return {"cell_bboxes":[...]}, top to bottom.',
+        'section_membership':'Select candidate boxes belonging to the section identified by heading_bbox. Return {"member_bboxes":[...]}, top to bottom then left to right.',
+        'table_membership':'Select candidate boxes belonging to the table identified by heading_bbox. Return {"member_bboxes":[...]}, top to bottom then left to right.',
+        'multiline_value':'Return the anchor and candidate lines belonging to the same value as {"line_bboxes":[...]}, top to bottom.',
+        'reading_order':'Order the specified line boxes in reading order. Return {"ordered_bboxes":[...]}.'}
+    if task=='layout_grounding': user=relations[schema['relation']]
+    else: user=instructions[task]
+    user+=' Coordinates are [xmin,ymin,xmax,ymax] normalized to 0–1000 relative to the full image.'
+    if schema is not None: user+='\nRequest: '+compact(schema)
+    messages=[{'role':'system','content':'You are a document understanding assistant. Use only visual evidence. Return valid JSON only.'},
+              {'role':'user','content':[{'type':'image','image':image},{'type':'text','text':user}]}]
+    if include_target: messages.append({'role':'assistant','content':record['ground_truth_json']})
+    return messages

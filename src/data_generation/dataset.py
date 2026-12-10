@@ -57,5 +57,5 @@ def coverage(documents,manifest):
             elif isinstance(n,Region): counts['reserved_region'][n.region_type]+=1
         counts['field_state']['absent']+=len(d.metadata.get('absent_fields',[]))
     for m in manifest:
-        counts['task'][m['task']]+=1; counts['split'][m['split']]+=1; counts['template_family'][m['template_family']]+=1; counts['schema_mode'][m['schema_mode']]+=1
+        counts['task'][m['task']]+=1; counts['template_family'][m['template_family']]+=1; counts['schema_mode'][m['schema_mode']]+=1
     return {k:dict(v) for k,v in counts.items()}

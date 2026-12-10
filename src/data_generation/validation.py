@@ -57,9 +57,11 @@ def leaves(obj,path=()):
     else: yield path,obj
 
 
-def validate_annotation(doc,ann,request=None):
+def validate_annotation(doc,ann,request=None,evidence=None):
     strict_loads(compact(ann.target)); nodes={n.node_id:n for n in walk(doc.nodes)}; comps={c.computation_id:c for c in doc.computations}
     actual=dict(leaves(ann.target)); grounded={}
+    hidden={(e['node_id'], e.get('row_id'), e.get('column_id')) for e in (evidence or [])
+            if e['component']=='value' and e['visibility'] in ('partially_occluded','fully_occluded','unreadable')}
     for g in ann.groundings:
         p=tuple(g['target_path']); ref=g['source_ref']; typ=g['component']
         if p in grounded: raise ValueError('Duplicate grounding')
@@ -69,6 +71,9 @@ def validate_annotation(doc,ann,request=None):
             table=nodes[ref['node_id']]; row=next(r for r in table.rows if r.row_id==ref['row_id']); expected=row.cells[ref['column_id']].display_value
         elif typ=='text': expected=' '.join(nodes[ref].lines)
         else: expected=nodes[ref].value.display_value
+        if typ=='value' and ref is not None:
+            k=(ref['node_id'],ref['row_id'],ref['column_id']) if isinstance(ref,dict) else (ref,None,None)
+            if k in hidden: expected=None
         if p not in actual or type(actual[p]) is not type(expected) or actual[p]!=expected: raise ValueError(f'Grounding mismatch at {p}')
         grounded[p]=expected
     if actual!=grounded: raise ValueError('Incomplete grounding')

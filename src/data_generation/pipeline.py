@@ -15,7 +15,8 @@ from .annotation import induction, guided, requests, retarget_requests, arithmet
 from .validation import validate_document, validate_annotation
 from .normalization import compact
 from .rendering import Renderer
-from .dataset import jsonl, write_json, splits_for, coverage, difficulty
+from .grounding import visible_target, generate_auxiliary
+from .dataset import jsonl, write_json, coverage, difficulty
 from .token_budget import TokenProfiler
 
 
@@ -58,11 +59,8 @@ def run(root, config, output, balanced=False):
         raise ValueError('Each document must produce one image')
     config.pop('num_base_documents', None)
     config['num_images'] = target
-    ratios = config['splits']
-    if any(v < 0 for v in ratios.values()) or abs(sum(ratios.values()) - 1) > 1e-9:
-        raise ValueError('Split weights must be nonnegative and sum to one')
-    if config['holdout_families'] and 'test' not in ratios:
-        raise ValueError('Family holdouts require a test split')
+    for key in ('splits', 'holdout_families', 'training_task_weights'):
+        config.pop(key, None)
     public = (root / 'data/public').resolve()
     if output == public or output in public.parents or public in output.parents:
         raise ValueError('Output must not overlap data/public')
@@ -112,6 +110,8 @@ def generate(root, config, output, balanced):
             level = 'L3' if diff['table_count'] else 'L2' if diff['section_count'] else 'L1'
             for task, req, ann in options:
                 validate_annotation(doc, ann, req)
+                ann = visible_target(ann, result['evidence'])
+                validate_annotation(doc, ann, req, evidence=result['evidence'])
                 schema = compact(req.schema) if req else ''
                 if (task, schema) in seen_schemas:
                     continue
@@ -139,6 +139,19 @@ def generate(root, config, output, balanced):
                                                  'target': ann.target, 'groundings': ann.groundings}))
             if {r['task'] for r, _, _ in staged} != {'part1_schema_guided', 'part2_schema_induction'}:
                 raise ValueError('Image needs at least one accepted annotation for each task')
+            for aux in generate_auxiliary(doc, result, config.get('auxiliary_limits', {}), doc.seed):
+                task=aux['task']; sid=f'sample_{len(records)+len(staged)+1:06d}'
+                record={'sample_id':sid,'task':task,'image':rel,'schema_json':compact(aux['schema']),
+                        'ground_truth_json':compact(aux['ground_truth'])}
+                tokens=profiler.measure(record,path)
+                if tokens.get('fits') is False:
+                    rejected.append({'stage':'token_budget','document_id':doc.document_id,'task':task,'reason':'Auxiliary exceeds token budget','tokens':tokens})
+                    continue
+                manifest={'sample_id':sid,'task':task,'base_doc_id':doc.base_doc_id,'document_id':doc.document_id,
+                          'image_id':image_id,'family_id':doc.family_id,'domain':doc.domain,'profile':doc.profile,
+                          'register':doc.register,'seed':doc.seed,'template_family':result['render_spec']['template_family'],
+                          'schema_mode':aux['schema'].get('relation',aux['schema'].get('mode',task)), 'tokens':tokens}
+                staged.append((record,manifest,{'sample_id':sid,'target':aux['ground_truth'],'groundings':[]}))
         except ValueError as exc:
             rejected.append({'stage': 'render_or_export', 'document_id': doc.document_id,
                              'seed': doc.seed, 'reason': str(exc)})
@@ -147,10 +160,9 @@ def generate(root, config, output, balanced):
         hashes.add(digest)
         result.update(image_path=rel, sha256=digest)
         rendered.append(result)
-        image_rows.append({'image_id': image_id, 'image': rel, 'difficulty': level,
-                           'annotations': [{'sample_id': r['sample_id'], 'task': r['task'],
-                                            'schema': json.loads(r['schema_json']) if r['schema_json'] else None,
-                                            'ground_truth': a['target']} for r, _, a in staged]})
+        image_rows.append({'image': rel, 'annotations': [
+            {'id': i, 'task': r['task'], 'schema': json.loads(r['schema_json']) if r['schema_json'] else None,
+             'ground_truth': a['target']} for i,(r,_,a) in enumerate(staged,1)]})
         accepted_docs.append(doc)
         request_rows.extend({'document_id': doc.document_id, **asdict(req)} for req in reqs)
         for record, manifest, ann in staged:
@@ -200,13 +212,7 @@ def generate(root, config, output, balanced):
             except ValueError as exc:
                 rejected.append({'stage': 'counterfactual', 'document_id': doc.document_id, 'reason': str(exc)})
 
-    # Allocate only accepted base groups, preserving family holdouts and profile stratification.
     base_docs = list({d.base_doc_id: d for d in accepted_docs if 'counterfactual' not in d.metadata}.values())
-    assignments = splits_for(base_docs, config)
-    for row, doc in zip(image_rows, accepted_docs):
-        row['split'] = assignments[doc.base_doc_id]
-    for manifest in manifests:
-        manifest['split'] = assignments[manifest['base_doc_id']]
     jsonl(output / 'annotations.jsonl', image_rows)
     for name, rows in [('documents', [d.to_dict() for d in accepted_docs]), ('requests', request_rows),
                        ('groundings', annotations), ('manifest', manifests), ('render_evidence', rendered), ('rejections', rejected)]:
@@ -217,8 +223,6 @@ def generate(root, config, output, balanced):
              'accepted_base_documents': len(base_docs), 'accepted_canonical_documents': len(accepted_docs),
              'counterfactual_images': len(accepted_docs) - len(base_docs), 'base_attempts': base_attempts,
              'task_records': len(records), 'task_counts': dict(Counter(r['task'] for r in records)),
-             'split_counts': dict(Counter(m['split'] for m in manifests)),
-             'image_split_counts': dict(Counter(r['split'] for r in image_rows)),
              'profile_counts': dict(Counter(d.profile for d in accepted_docs)),
              'family_counts': dict(Counter(d.family_id for d in accepted_docs)),
              'rejection_counts': dict(Counter(x['stage'] for x in rejected)),
@@ -226,7 +230,7 @@ def generate(root, config, output, balanced):
     write_json(output / 'metadata/statistics.json', stats)
     write_json(output / 'metadata/validation_report.json', {'accepted_images': len(rendered), 'accepted_records': len(records),
                'rejections': len(rejected), 'checks': ['canonical source state', 'unique normalized keys', 'request shape',
-               'leaf grounding', 'rendered DOM text', 'bounding-box containment', 'unique image hashes', 'both tasks per image',
+               'leaf grounding', 'rendered DOM text', 'bounding-box containment', 'unique image hashes', 'both primary tasks per image', 'auxiliary full-image coordinates', 'controlled occlusion target masking',
                'exact image count'], 'limitations': ['DOM checks do not prove human/model legibility',
                'Official scorer and exact prompts not bundled', 'Semantic aliases and family plausibility require human review']})
     resource_hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()

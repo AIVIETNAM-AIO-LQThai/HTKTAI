@@ -10,3 +10,5 @@
 *.pkl
 *.txt
 *.zip
+
+__pycache__/
